@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-3.0-only
 # Copyright (C) 2026 Leo Kuroshita (@kurogedelic), Hügelton Instruments
-"""Install a Felucca package (.fwsc) on an FM-1 over USB-MIDI.
+"""Install a Felucca package (.fwsc) on an FM-1 (or an M-Vave SMK-37 Pro) over USB-MIDI.
 
 The same update as the web installer (web/fm1ota.js): step 1, the
 running firmware reads parts of the package and starts the update loader;
@@ -9,8 +9,9 @@ step 2, the loader reads the whole package and writes it. In both steps the
 device asks (SysEx read requests on the logical image) and we answer. Then
 the FM-1 restarts and the installed identity is checked.
 
-  fm1_install.py PACKAGE.fwsc [--port NAME] [--yes] [--force]
+  fm1_install.py PACKAGE.fwsc [--port NAME] [--yes] [--force] [--fm1]
   fm1_install.py FM-1.fwsc            (the official V15 file: back to the stock firmware)
+  fm1_install.py SMK-37_Pro_016.fwsc (the official SMK-37 Pro V016 file: back to the stock firmware)
   fm1_install.py --info [--port NAME]
 
 If the FM-1 is still in update mode (an earlier install was cut off), the
@@ -19,6 +20,14 @@ install finishes the write. Needs mido with python-rtmidi.
 Exit codes: 0 done, 1 cancelled or other error, 2 bad arguments or package,
 3 FM-1 not found, 4 connection lost or the device stopped, 5 timeout (no
 loader / no restart), 6 wrong model, or another identity after the install.
+
+Packages: 20 interleave blocks (FM-1, Felucca, the SMK build) or more (the stock SMK-37 Pro v016 has 36: the extra
+markers are 0x7D); the count is detected and checked with the files' CRCs.
+
+A stock package (without SLOOP's loader) is checked by its contents, not by the identity it or the
+device reports: one laid out for the FM-1 (flash.bin's length, its region table) is never written to an
+SMK-37, and to a device that reports an FM-1 only when the user confirms it is one (--fm1, or the
+question): an SMK-37 running a third-party FM-1 firmware reports an FM-1 too.
 """
 import argparse
 import hashlib
@@ -31,12 +40,15 @@ HS_QUERY = bytes([0xF0, 0x00, 0x32, 0x45, 0x00, 0x00, 0x00, 0x40, 0x7F, 0xF7])
 UPGRADE = bytes([0xF0, 0x22, 0x24, 0x35, 0x7F, 0xF7])
 FINISH_CHECK, FINISH_WRITE = 0xE0000000, 0xF0000000
 MAXDATA = 512
-BLOCKS, BLK, KEEP = 20, 0x30, 0x2F
+BLOCKS, BLK, KEEP = 20, 0x30, 0x2F         # BLOCKS: the identity blocks (more may follow, see block_count)
+MAX_BLOCKS = 64
 LOADER_MARK = b"FELUCCA-LOADER-1"
 # the unmodified official FM-1 V15 (FM-1.fwsc from M-VAVE): returning to it is allowed without --force,
 # as the web installer's "Return to official V15" (web/fm1pkg.js validateStockPackage)
 STOCK_V15_SHA256 = "db1642b2b6fa5c2cccb11ffd13878068bb28601678d3644049f99dc40e7edb8a"
-PORT_RE = re.compile(r"fm-1|felucca|ota|composite|sinco|usb-midi", re.I)   # never probe other gear
+# the unmodified official SMK-37 Pro V016 (SMK-37_Pro_016.fwsc, 36 interleave blocks): the return of an SMK-37 Pro
+STOCK_SMK016_SHA256 = "2d98ce72530e71d617384963423820536f094501299e2cfec0a8d3c3fb6bcfb0"
+PORT_RE = re.compile(r"fm-1|smk|elite|mke-p37|starry|felucca|melodee|fomni|x0x|makkuro|snoop|vector|vox|ota|composite|sinco|usb-midi", re.I)   # never probe other gear
 
 # seconds; the tests shorten them
 DELAY = {"open": 0.3, "start": 2.0, "reply": 0.01, "loader": 3.0, "reboot": 3.0, "retry": 1.0,
@@ -44,7 +56,8 @@ DELAY = {"open": 0.3, "start": 2.0, "reply": 0.01, "loader": 3.0, "reboot": 3.0,
          "wait_loader": 30.0, "wait_reboot": 40.0}
 
 EXIT = {"usage": 2, "badpkg": 2, "notfound": 3, "model": 6, "lost": 4, "stopped": 4, "badreq": 4,
-        "noloader": 5, "noreturn": 5, "mismatch": 6}
+        "noloader": 5, "noreturn": 5, "mismatch": 6,
+        "fm1pkg": 6, "board": 6, "fm1confirm": 6}
 
 
 class InstallError(Exception):
@@ -119,30 +132,124 @@ def parse_identity(pkt):
     d = unpack7(pkt[1:-1])
     if len(d) != 34 or d[:3] != b"\x00\x59\x11":
         return None
-    txt = printable(d[6:33].rstrip(b"\0"))
+    txt = printable(d[6:33].split(b"\0")[0])
     m = re.fullmatch(r"([^_]+)_(\d+)", txt)
     return Identity(txt, m[1], int(m[2])) if m else None
 
 
 # --------------------------------------------------------------- package ---
 
+def _id_char(m, i):
+    c = (m - i - 1) & 0xFF
+    return 0x20 <= c < 0x7F
+
+
+def identity_blocks(raw):
+    """the identity blocks: 20, or more when the identity is longer (the Starrykey 37 Play V016's
+    "STARRYKEY-37 PLAY_016" takes 21): further identity markers count only when unused 0x7D markers follow
+    them (the 36-block layout)"""
+    def marker(k):
+        return raw[k * BLK + KEEP] if (k + 1) * BLK <= len(raw) else None
+    n = BLOCKS
+    while n < MAX_BLOCKS and (m := marker(n)) is not None and m != 0x7D and _id_char(m, n):
+        n += 1
+    return n if n > BLOCKS and marker(n) == 0x7D else BLOCKS
+
+
 def product_of(raw):
-    """the package identity ("FM-1_906"): one marker byte after each of the first 20 blocks"""
+    """the package identity ("FM-1_906", "SMK-37 Pro_016"): one marker byte after each identity block (0x7D: none);
+    past the first 20 only when the package really has those blocks (the layout's count)"""
     if len(raw) < BLOCKS * BLK:
         raise InstallError("badpkg", "not an FM-1 package (too short)")
-    return "".join(chr((m - i - 1) & 0xFF) for i in range(BLOCKS) if (m := raw[i * BLK + KEEP]) != 0x7D)
+    ib = identity_blocks(raw)
+    n = BLOCKS if ib == BLOCKS else min(ib, layout(raw)[1])
+    return "".join(chr((m - i - 1) & 0xFF) for i in range(n) if (m := raw[i * BLK + KEEP]) != 0x7D)
 
 
-def logical_image(raw):
-    """the image the device reads during an update: the package without the 20 marker bytes"""
+def block_count(raw):
+    """interleave blocks: the identity blocks, then more while the marker is the unused 0x7D (SMK-37 Pro v016: 36).
+    A 20-block package can have 0x7D there by chance: deinterleave checks the CRCs and falls back."""
+    n = identity_blocks(raw)
+    while n < MAX_BLOCKS and (n + 1) * BLK <= len(raw) and raw[n * BLK + KEEP] == 0x7D:
+        n += 1
+    return n
+
+
+def logical_image(raw, blocks=BLOCKS):
+    """the image the device reads during an update: the package without the marker bytes"""
     out = bytearray()
-    for i in range(BLOCKS):
+    for i in range(blocks):
         out += raw[i * BLK:i * BLK + KEEP]
-    return bytes(out + raw[BLOCKS * BLK:])
+    return bytes(out + raw[blocks * BLK:])
+
+
+def _crc16(data, crc=0):
+    """CRC-16/XMODEM, as the package and the device use"""
+    for b in data:
+        crc ^= b << 8
+        for _ in range(8):
+            crc = ((crc << 1) ^ 0x1021) & 0xFFFF if crc & 0x8000 else (crc << 1) & 0xFFFF
+    return crc
+
+
+def _dec(b):
+    """JieLi ENC stream cipher (its own inverse)"""
+    out, key = bytearray(b), 0xFFFF
+    for i in range(len(out)):
+        out[i] ^= key & 0xFF
+        key = ((key << 1) ^ (0x1021 if key & 0x8000 else 0)) & 0xFFFF
+    return bytes(out)
+
+
+def files_ok(image):
+    """the logical image's header and file list are intact and flash.bin (0) / ota.bin (100) match their CRCs.
+    The stock packer's other entries store a CRC of something else: checked for their bounds only."""
+    if len(image) < 0x40:
+        return False
+    hdr = _dec(image[0:0x40])
+    if _crc16(hdr[2:0x40]) != int.from_bytes(hdr[0:2], "little"):
+        return False
+    count = int.from_bytes(hdr[8:10], "little")
+    if not 1 <= count <= 8 or len(image) < 0x40 + 0x50 * count:
+        return False
+    for i in range(count):
+        e = _dec(image[0x40 + i * 0x50:0x90 + i * 0x50])
+        typ = int.from_bytes(e[0:2], "little")
+        off, size = int.from_bytes(e[8:12], "little"), int.from_bytes(e[12:16], "little")
+        if off + size > len(image):
+            return False
+        if typ in (0, 100) and _crc16(image[off:off + size]) != int.from_bytes(e[4:6], "little"):
+            return False
+    return True
+
+
+def layout(raw):
+    """-> (logical image, block count): 20 blocks, or the detected count when the files' CRCs agree"""
+    n = block_count(raw)
+    if n != BLOCKS:
+        image = logical_image(raw, n)
+        if files_ok(image) or not files_ok(logical_image(raw, BLOCKS)):
+            return image, n
+    return logical_image(raw, BLOCKS), BLOCKS
+
+
+def deinterleave(raw):
+    """the logical image: 20 blocks, or the detected count when the files' CRCs agree"""
+    return layout(raw)[0]
 
 
 def model_of(text):
     return text.split("_")[0].removeprefix("ota-")
+
+
+# the SMK-37 Pro, SMK-37 Elite, MKE-P37, Starrykey 37 Play and the SMK-37+VA mod: one keyboard under several names
+SMK_FAMILY = re.compile(r"SMK-37[ +].*|MKE-P37|STARRYKEY-37.*", re.I)
+
+
+def same_keyboard(a, b):
+    """the models of identities a and b are the same hardware (never an FM-1 and an SMK)"""
+    ma, mb = model_of(a), model_of(b)
+    return ma == mb or bool(SMK_FAMILY.fullmatch(ma) and SMK_FAMILY.fullmatch(mb))
 
 
 # ------------------------------------------------------------------ MIDI ---
@@ -358,10 +465,14 @@ class Updater:
         step("done", back.id.text)
         return back.id.text
 
-    def install(self, dev, image, product, step=lambda *a: None):
+    def install(self, dev, image, product, step=lambda *a: None, fm1_ok=False):
         """running firmware -> loader -> new firmware; dev from find(). A device already in
         update mode only needs the write."""
-        if model_of(dev.id.text) != model_of(product):
+        refusal = board_refusal(model_of(dev.id.text), image, fm1_ok)   # (the package's board, before anything)
+        if refusal:
+            dev.link.close()
+            raise refusal
+        if not same_keyboard(dev.id.text, product):
             dev.link.close()
             raise InstallError("model", f"the device is {dev.id.text}, the package is for {product}")
         ota = dev if dev.id.loader else self.check(dev, image, step)
@@ -379,12 +490,109 @@ def load_package(path, force):
     product = product_of(raw)
     if not re.fullmatch(r"[^_]+_\d+", product):
         raise InstallError("badpkg", f"{path}: not an FM-1 package (identity {product!r})")
-    official = hashlib.sha256(raw).hexdigest() == STOCK_V15_SHA256
+    official = hashlib.sha256(raw).hexdigest() in (STOCK_V15_SHA256, STOCK_SMK016_SHA256)
     if LOADER_MARK not in raw and not official and not force:
         raise InstallError("badpkg", f"{path}: no Felucca update loader in this package; only Felucca's own "
-                                     "packages and the unmodified official V15 (FM-1.fwsc) are installed "
-                                     "(--force overrides)")
-    return product, logical_image(raw)
+                                     "packages and the unmodified official V15 (FM-1.fwsc) or SMK-37 Pro V016 "
+                                     "(SMK-37_Pro_016.fwsc) are installed (--force overrides)")
+    return product, deinterleave(raw)
+
+
+# ---------------------------------------------------- the package's board ---
+# Read from the package itself, never from an identity: the FM-1's and the SMK-37's official packages share the
+# head (0x0-0x3FFF) and the update loader, and a third-party FM-1 firmware running on an SMK-37 reports an FM-1
+# identity. Installed on an SMK-37, the FM-1's stock package erases the factory calibration (BTIF / USRTRIM
+# 0xC0000-0xC1FFF) and writes the FM-1's USR image over the SMK's (0xF4000). The board: flash.bin's length (SMK-37
+# 0x9D000, FM-1 0x93000), its region table (app offset 0x60 = flash 0x4060-0x411F, SFC-enciphered with the chip
+# key 0x980F: BTIF and USR at 0xC0000 / 0xF4000 on the SMK-37, 0xE9000 / 0xEA000 on the FM-1) and where a USR
+# image (UFW entry 50) goes.
+FM1_STOCK_MSG = "This is the FM-1 firmware. Your keyboard is an SMK-37? Don't install it."
+FM1_CONFIRM_MSG = (FM1_STOCK_MSG + " On an SMK-37 it erases the keyboard's calibration. Install it only on an FM-1. "
+                   "SMK-37 owners whose keyboard runs an FM-1 firmware (it then reports an FM-1): use the SMK-37 "
+                   "package from M-Vave, never this one.")
+LAYOUT = {"smk": (0x9D000, 0xC0000, (0xF4000, 0xA000)), "fm1": (0x93000, 0xE9000, (0xEA000, 0x12000))}
+SMK_MODEL_RE = re.compile(r"(ota-)?(SMK-37([ +].*)?|MKE-P37|STARRYKEY-37.*)", re.I)   # the SMK-37 keyboard's names
+
+
+def _sfc(data, base, key=0x980F):
+    """the JieLi SFC cipher of the app area (32-byte blocks, its own inverse)"""
+    out = bytearray(data)
+    for i in range(0, len(out), 32):
+        k = (key ^ ((base + i) >> 2)) & 0xFFFF
+        for j in range(i, min(i + 32, len(out))):
+            out[j] ^= k & 0xFF
+            k = ((k << 1) ^ (0x1021 if k & 0x8000 else 0)) & 0xFFFF
+    return bytes(out)
+
+
+def package_files(image):
+    """[(type, offset, size, USR target, USR size)] from the UFW file list"""
+    if len(image) < 0x40:
+        return []
+    rd = lambda b, o, n: int.from_bytes(b[o:o + n], "little")  # noqa: E731
+    count = rd(_dec(image[0:0x40]), 8, 2)
+    out = []
+    for i in range(min(count, 11)):
+        if 0x90 + i * 0x50 > len(image):
+            break
+        e = _dec(image[0x40 + i * 0x50:0x90 + i * 0x50])
+        out.append((rd(e, 0, 2), rd(e, 8, 4), rd(e, 12, 4), rd(e, 0x1C, 4), rd(e, 0x20, 4)))
+    return out
+
+
+def region_table(flash):
+    """flash.bin's region table: {name: (address, size)}"""
+    if len(flash) < 0x4120:
+        return {}
+    t, out = _sfc(flash[0x4060:0x4120], 0x60), {}
+    for r in range(0, 0xC0, 32):
+        name = bytearray()
+        for c in t[r + 16:r + 32]:
+            if not 0x20 < c < 0x7F:
+                break
+            name.append(c)
+        if name:
+            out[name.decode()] = (int.from_bytes(t[r + 4:r + 8], "little"), int.from_bytes(t[r + 8:r + 12], "little"))
+    return out
+
+
+def package_board(image):
+    """"smk", "fm1" (any sign of the FM-1's layout) or None (not a package, or another layout)"""
+    files = package_files(image)
+    fl = next((f for f in files if f[0] == 0), None)
+    if not fl or fl[1] + fl[2] > len(image):
+        return None
+    rt = region_table(image[fl[1]:fl[1] + fl[2]])
+    usr = [(f[3], f[4]) for f in files if f[0] == 50]
+    s_len, s_btif, s_usr = LAYOUT["smk"]
+    f_len, f_btif, f_usr = LAYOUT["fm1"]
+    if fl[2] == s_len and rt.get("BTIF", (0,))[0] == s_btif and rt.get("USR") == s_usr and all(u == s_usr for u in usr):
+        return "smk"
+    if fl[2] == f_len or rt.get("BTIF", (0,))[0] == f_btif or rt.get("USR", (0,))[0] == f_usr[0] or \
+            any(u[0] == f_usr[0] for u in usr):
+        return "fm1"
+    return None
+
+
+def is_stock(image):
+    """a stock package (M-Vave's, or any without our update loader): flash.bin, and a loader that is not ours"""
+    return any(f[0] == 0 for f in package_files(image)) and LOADER_MARK not in image
+
+
+def board_refusal(model, image, fm1_ok=False):
+    """None, or why image must not be written to a device reporting model (nothing is sent): "fm1pkg" an FM-1
+    layout for an SMK-37; "board" a stock package not laid out for the SMK-37 on one; "fm1confirm" such a stock
+    package on a device reporting another model (an FM-1, or an SMK-37 under an FM-1 firmware), unless the user
+    confirmed the device is an FM-1 (fm1_ok)"""
+    board, smk = package_board(image), bool(SMK_MODEL_RE.fullmatch(model))
+    if smk and board == "fm1":
+        return InstallError("fm1pkg", f"{FM1_STOCK_MSG} (The device reports {model}.) Nothing was sent.")
+    if not is_stock(image) or board == "smk":
+        return None
+    if smk:
+        return InstallError("board", "this package is not laid out for the SMK-37 (flash.bin, region table): "
+                                     "nothing was sent")
+    return None if fm1_ok else InstallError("fm1confirm", FM1_CONFIRM_MSG + " If the device is an FM-1: --fm1.")
 
 
 def not_found(up):
@@ -440,9 +648,14 @@ def run(a, backend, out, ask):
         dev.link.close()
         print("cancelled", file=out)
         return 1
+    fm1_ok = a.fm1                       # a stock package not laid out for the SMK-37: only on an FM-1, confirmed
+    if (not fm1_ok and not a.yes and is_stock(image) and package_board(image) != "smk"
+            and not SMK_MODEL_RE.fullmatch(model_of(dev.id.text))):
+        print(FM1_CONFIRM_MSG, file=out)
+        fm1_ok = ask("Is the device an FM-1 (not an SMK-37)? [y/N] ")
     prog = Progress(out)
     try:
-        up.install(dev, image, product, prog)
+        up.install(dev, image, product, prog, fm1_ok)
     finally:
         prog.end()
     return 0
@@ -462,6 +675,7 @@ def main(argv=None, backend=None, out=sys.stdout, ask=ask_tty):
     ap.add_argument("--port", metavar="NAME", help="MIDI port to use (part of its name)")
     ap.add_argument("--yes", action="store_true", help="do not ask for confirmation")
     ap.add_argument("--force", action="store_true", help="install a package without the Felucca loader marker")
+    ap.add_argument("--fm1", action="store_true", help="the device is an FM-1: a stock package not laid out for the SMK-37 may be written (never to an SMK-37)")
     a = ap.parse_args(argv)
     if bool(a.info) == bool(a.package):
         ap.error("give a PACKAGE.fwsc or --info")
